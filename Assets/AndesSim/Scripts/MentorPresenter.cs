@@ -16,6 +16,7 @@ namespace AndesSim
     public sealed class MentorPresenter : MonoBehaviour
     {
         public event Action RestartRequested;
+        public event Action CinematicSkipRequested;
         public event Action HistoryClosed;
 
         public string MentorDisplayName => "Elliot Alderson";
@@ -26,9 +27,27 @@ namespace AndesSim
         public int PendingMessageCount => incoming.Count + (IsMentorTyping ? 1 : 0);
         public bool IsReadyForAction => built && !IsMentorTyping && !AwaitingNextMessage && incoming.Count == 0;
         public bool CanExecuteQuery => IsTerminalOpen && runCommand != null && executeAuthorized && IsReadyForAction &&
-            !MobileExperience.IsPaused && !confirmingRestart;
+            !MobileExperience.IsPaused && !confirmingRestart && !CinematicActive;
         public bool IsReading => modal || IsTerminalOpen || confirmingRestart || IsHistoryOpen;
-        public bool BlocksWorldInput => IsReading;
+        bool cinematicActive;
+        public bool CinematicActive
+        {
+            get => cinematicActive;
+            set
+            {
+                if (cinematicActive == value) return;
+                cinematicActive = value;
+                if (!built) return;
+                SetTerminalVisibility();
+                LayoutActions();
+                RefreshActions();
+            }
+        }
+        public bool BlocksWorldInput => IsReading || CinematicActive;
+        [SerializeField] Font interfaceFont;
+        public Font InterfaceFont => interfaceFont != null ? interfaceFont : Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf");
+        public bool PresentationPaused => MobileExperience.IsPaused || IsHistoryOpen || confirmingRestart;
+        public bool IsVoicePlaying => voiceSource != null && voiceSource.isPlaying;
         public bool PointerOverUI
         {
             get
@@ -40,7 +59,7 @@ namespace AndesSim
         }
         public bool IsHistoryOpen => historyPanel != null && historyPanel.gameObject.activeSelf;
         public bool IsScreenPointOverUI(Vector2 point) => Contains(dialogue, point) || Contains(objectives, point) ||
-            Contains(terminalPanel, point) || Contains(historyPanel, point) || Contains(restartPanel, point);
+            (!CinematicActive && Contains(terminalPanel, point)) || Contains(historyPanel, point) || Contains(restartPanel, point);
         public int ChatMessageCount => history.Count;
         public int MessageCount => history.Count;
         public int PlayerMessageCount { get; private set; }
@@ -63,16 +82,18 @@ namespace AndesSim
         public AudioClip ReceivedMessageAudioClip => notificationClip;
         public int NotificationSoundCount { get; private set; }
 
-        static readonly Color Background = new Color(.018f, .032f, .047f, 1f);
-        static readonly Color Surface = new Color(.040f, .064f, .085f, 1f);
-        static readonly Color Muted = new Color(.58f, .70f, .78f, 1f);
-        static readonly Color White = new Color(.93f, .97f, 1f, 1f);
-        static readonly Color Mint = new Color(.43f, .98f, .78f, 1f);
+        static readonly Color Background = OperationsUI.Panel;
+        static readonly Color Surface = OperationsUI.Raised;
+        static readonly Color Muted = OperationsUI.Muted;
+        static readonly Color White = OperationsUI.Ivory;
+        static readonly Color Mint = OperationsUI.Mint;
         static readonly Color Cyan = new Color(.40f, .83f, 1f, 1f);
         static readonly Color Green = new Color(.66f, 1f, .71f, 1f);
         static readonly Color Coral = new Color(1f, .64f, .53f, 1f);
         const float DeliveryDelay = 1.2f;
-        readonly Queue<(string text, bool authorizesQuery)> incoming = new Queue<(string, bool)>();
+        [SerializeField] AudioClip[] voiceClips = Array.Empty<AudioClip>();
+        readonly Dictionary<string, AudioClip> voiceById = new Dictionary<string, AudioClip>(StringComparer.Ordinal);
+        readonly Queue<(string text, string voiceId, bool authorizesQuery)> incoming = new Queue<(string, string, bool)>();
         readonly List<string> history = new List<string>();
         readonly List<Button> buttons = new List<Button>();
         readonly Dictionary<Button, bool> desiredEnabled = new Dictionary<Button, bool>();
@@ -81,14 +102,25 @@ namespace AndesSim
         Camera uiCamera;
         Font font;
         RectTransform root, safe, dialogue, objectives, terminalPanel, outputContent, dialogueContent, historyContent, historyPanel, restartPanel;
+        RectTransform portraitRect, speakerRect, dialogueActions;
         ScrollRect dialogueScroll, outputScroll, historyScroll;
         Text statusLabel, objectiveHeading, objectiveLabel, evidenceLabel, typingLabel, primaryLabel, secondaryLabel;
         Text dialogueBody, outputLabel, commandLabel, terminalState;
+        Text outputSource;
+        Image terminalIndicator;
+        RectTransform voiceMeter;
+        readonly RectTransform[] voiceBars = new RectTransform[4];
+        readonly float[] voiceSamples = new float[64];
+        float nextVoiceSample;
         Button primaryButton, secondaryButton, confirmButton, cancelButton, executeButton;
+        Button skipButton;
+        CanvasGroup terminalVisibility;
         Action primaryAction, secondaryAction;
         Action runCommand;
         bool executeAuthorized;
         AudioSource notificationSource;
+        AudioSource voiceSource;
+        bool voicePaused;
         AudioClip notificationClip;
         Coroutine delivery;
         string requestedMessage = string.Empty;
@@ -102,7 +134,7 @@ namespace AndesSim
         void Awake() => EnsureBuilt();
 
         public void Show(string chapter, string objective, string message, string actionLabel, Action action,
-            int currentStep, int totalSteps, bool modal = false)
+            int currentStep, int totalSteps, bool modal = false, params string[] voiceIds)
         {
             EnsureBuilt();
             this.modal = modal;
@@ -110,31 +142,35 @@ namespace AndesSim
             bool complete = totalSteps > 0 && currentStep == totalSteps;
             objectiveHeading.text = complete ? "CASO CERRADO" : "OBJETIVO ACTUAL";
             objectiveLabel.text = complete ? "Entrenamiento completado" : objective ?? string.Empty;
-            SetMessage(message);
+            SetMessage(message, voiceIds);
             SetActions(actionLabel, action);
         }
 
-        public void SetMessage(string message)
+        public void SetMessage(string message, params string[] voiceIds)
         {
             EnsureBuilt();
             if (string.IsNullOrWhiteSpace(message)) return;
             // Blank lines separate authored sections. Single line breaks stay inside a section.
+            int index = 0;
             foreach (var section in message.Split(new[] { "\n\n" }, StringSplitOptions.RemoveEmptyEntries))
             {
-                if (!string.IsNullOrWhiteSpace(section)) EnqueueSection(section.Trim());
+                if (string.IsNullOrWhiteSpace(section)) continue;
+                EnqueueSection(section.Trim(), index < voiceIds.Length ? voiceIds[index] : null);
+                index++;
             }
         }
 
-        void EnqueueSection(string text, bool authorizesQuery = false)
+        void EnqueueSection(string text, string voiceId, bool authorizesQuery = false)
         {
             requestedMessage = text;
-            incoming.Enqueue((text, authorizesQuery));
+            incoming.Enqueue((text, voiceId, authorizesQuery));
             if (delivery == null && !AwaitingNextMessage) delivery = StartCoroutine(DeliverMessages());
             RefreshActions();
         }
 
         public void CancelPendingMessages()
         {
+            StopVoice();
             if (delivery != null) StopCoroutine(delivery);
             delivery = null;
             incoming.Clear();
@@ -190,18 +226,21 @@ namespace AndesSim
             RefreshActions();
         }
 
-        public void SetTerminal(string command, string instruction, Action execute)
+        public void SetTerminal(string command, string instruction, Action execute, string voiceId)
         {
             EnsureBuilt();
             commandLabel.text = "$ " + command;
             terminalState.text = "ESPERANDO A ELLIOT";
+            terminalState.color = Muted;
+            terminalIndicator.color = Muted;
+            outputSource.text = "";
             outputLabel.text = string.Empty;
             outputLabel.color = Green;
             ScrollToStart(outputScroll);
             executeAuthorized = false;
             runCommand = execute;
             terminalPanel.gameObject.SetActive(true);
-            EnqueueSection(instruction, authorizesQuery: true);
+            EnqueueSection(instruction, voiceId, authorizesQuery: true);
         }
 
         public void SetTerminalOutput(string output, bool success)
@@ -210,6 +249,15 @@ namespace AndesSim
             outputLabel.text = output ?? string.Empty;
             outputLabel.color = success ? Green : Coral;
             terminalState.text = success ? "RESULTADO DISPONIBLE" : "ERROR DE CONSULTA";
+            terminalState.color = success ? Green : Coral;
+            terminalIndicator.color = terminalState.color;
+            int count = 0;
+            if (!string.IsNullOrEmpty(output))
+            {
+                count = 1;
+                foreach (char c in output) if (c == '\n') count++;
+            }
+            outputSource.text = count + (count == 1 ? " línea de salida" : " líneas de salida");
             Canvas.ForceUpdateCanvases();
             ResizeScroll(outputScroll, outputContent, outputLabel);
             ScrollToStart(outputScroll);
@@ -230,7 +278,8 @@ namespace AndesSim
             // Deliver one instruction. A queued instruction requires an explicit
             // acknowledgement, so it cannot replace the one the player is reading.
             if (incoming.Count == 0) yield break;
-            var (message, authorizesQuery) = incoming.Dequeue();
+            var (message, voiceId, authorizesQuery) = incoming.Dequeue();
+            StopVoice();
             IsMentorTyping = true;
             writingBegan = Time.unscaledTime;
             LayoutActions();
@@ -245,6 +294,11 @@ namespace AndesSim
             AppendBubble(message, false, false);
             dialogueBody.text = message;
             resetDialogueScroll = true;
+            if (voiceId != null && voiceById.TryGetValue(voiceId, out var voice))
+            {
+                voiceSource.clip = voice;
+                voiceSource.Play();
+            }
             if (notificationSource != null && notificationClip != null)
             {
                 notificationSource.PlayOneShot(notificationClip);
@@ -257,6 +311,8 @@ namespace AndesSim
             {
                 executeAuthorized = true;
                 terminalState.text = "LISTA PARA EJECUTAR";
+                terminalState.color = Mint;
+                terminalIndicator.color = Mint;
             }
             LayoutActions();
             RefreshActions();
@@ -264,6 +320,7 @@ namespace AndesSim
 
         void InvokePrimaryAction()
         {
+            if (CinematicActive) return;
             if (!AwaitingNextMessage) { primaryAction?.Invoke(); return; }
             if (IsMentorTyping || incoming.Count == 0 || confirmingRestart) return;
             AwaitingNextMessage = false;
@@ -277,6 +334,8 @@ namespace AndesSim
         void Update()
         {
             if (!built) return;
+            UpdateVoicePause();
+            UpdateVoiceMeter();
 
             typingLabel.text = IsMentorTyping
                 ? "Elliot está escribiendo" + new string('.', 1 + Mathf.FloorToInt((Time.unscaledTime - writingBegan) * 6) % 3)
@@ -400,7 +459,7 @@ namespace AndesSim
         {
             if (built) return;
             built = true;
-            font = Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf");
+            font = InterfaceFont;
             uiCamera = Camera.main;
             var item = new GameObject("Mentor_Training_HUD", typeof(RectTransform), typeof(Canvas), typeof(CanvasScaler), typeof(GraphicRaycaster));
             item.transform.SetParent(transform, false);
@@ -434,6 +493,11 @@ namespace AndesSim
             BuildDialogue();
             BuildTerminal();
             BuildNotification();
+            foreach (var clip in voiceClips)
+                if (clip != null) voiceById[clip.name] = clip;
+            voiceSource = gameObject.AddComponent<AudioSource>();
+            voiceSource.playOnAwake = false;
+            voiceSource.spatialBlend = 0;
             terminalPanel.gameObject.SetActive(false);
             LayoutActions();
             RefreshActions();
@@ -442,6 +506,7 @@ namespace AndesSim
         void BuildDialogue()
         {
             objectives = Box(safe, "Objectives", Background);
+            OperationsUI.Round(objectives.GetComponent<Image>());
             Place(objectives, 18, 14, 485, 137);
             objectiveHeading = Label(objectives, "OBJETIVO ACTUAL", 16, 11, 445, 22, 14, Mint, FontStyle.Bold);
             objectiveLabel = Label(objectives, "", 16, 37, 451, 53, 21, White, FontStyle.Bold);
@@ -450,21 +515,33 @@ namespace AndesSim
             statusLabel = Label(objectives, "", 16, 91, 451, 38, 14, Muted);
 
             dialogue = Box(safe, "MentorDialogue", Background);
+            OperationsUI.Round(dialogue.GetComponent<Image>());
             dialogue.anchorMin = Vector2.zero;
             dialogue.anchorMax = Vector2.right;
             dialogue.offsetMin = new Vector2(18, 14);
             dialogue.offsetMax = new Vector2(-18, 210);
 
-            var portrait = new GameObject("ElliotPortrait", typeof(RectTransform), typeof(DialoguePortrait)).GetComponent<RectTransform>();
-            portrait.SetParent(dialogue, false);
-            Place(portrait, 18, 24, 94, 94);
-            var photo = portrait.GetComponent<DialoguePortrait>();
+            portraitRect = new GameObject("ElliotPortrait", typeof(RectTransform), typeof(DialoguePortrait)).GetComponent<RectTransform>();
+            portraitRect.SetParent(dialogue, false);
+            Place(portraitRect, 18, 24, 94, 94);
+            var photo = portraitRect.GetComponent<DialoguePortrait>();
             photo.texture = Resources.Load<Texture2D>("ElliotPortrait");
             photo.raycastTarget = false;
             photo.color = photo.texture != null ? Color.white : Surface;
 
             var name = Label(dialogue, MentorDisplayName, 132, 17, 350, 30, 24, Mint, FontStyle.Bold);
             name.name = "DialogueSpeaker";
+            speakerRect = name.rectTransform;
+            voiceMeter = Box(speakerRect, "Actividad de voz", Color.clear);
+            Place(voiceMeter, 222, 4, 28, 18);
+            for (int i = 0; i < voiceBars.Length; i++)
+            {
+                voiceBars[i] = Box(voiceMeter, "Nivel", Mint);
+                voiceBars[i].anchorMin = voiceBars[i].anchorMax = new Vector2(0, .5f);
+                voiceBars[i].anchoredPosition = new Vector2(4 + i * 6, 0);
+                voiceBars[i].sizeDelta = new Vector2(3f, 4f);
+            }
+            voiceMeter.gameObject.SetActive(false);
             var spoken = CreateScroll(dialogue, "CurrentDialogue", out _, out dialogueContent, false);
             Stretch(spoken);
             spoken.offsetMin = new Vector2(124, 34);
@@ -474,6 +551,7 @@ namespace AndesSim
             typingLabel = Label(dialogue, "", 132, 170, 400, 21, 15, Mint);
 
             var actions = Box(dialogue, "DialogueActions", Surface);
+            dialogueActions = actions;
             actions.anchorMin = new Vector2(1, 0);
             actions.anchorMax = Vector2.one;
             actions.offsetMin = new Vector2(-306, 10);
@@ -484,7 +562,18 @@ namespace AndesSim
             secondaryLabel = secondaryButton.GetComponentInChildren<Text>();
             Place(secondaryButton.transform as RectTransform, 10, 94, 276, 52);
 
+            skipButton = MakeButton(dialogue, "SkipCinematic", "Omitir plano", () =>
+            {
+                if (CinematicActive && !PresentationPaused) CinematicSkipRequested?.Invoke();
+            }, false, false);
+            var skip = (RectTransform)skipButton.transform;
+            skip.anchorMin = skip.anchorMax = skip.pivot = Vector2.one;
+            skip.anchoredPosition = new Vector2(-12, -5);
+            skip.sizeDelta = new Vector2(155, 42);
+            skipButton.gameObject.SetActive(false);
+
             restartPanel = Box(safe, "ConfirmRestartPanel", Background);
+            OperationsUI.Round(restartPanel.GetComponent<Image>());
             Center(restartPanel, 580, 215);
             Label(restartPanel, "¿Reiniciar entrenamiento?", 22, 20, 536, 37, 24, White, FontStyle.Bold);
             Label(restartPanel, "Se reiniciarán los objetivos, las evidencias y las defensas. Podrás consultar el historial de esta sesión.",
@@ -526,6 +615,20 @@ namespace AndesSim
             return label;
         }
 
+        public void SetCinematicLayout(bool compact)
+        {
+            if (!built) return;
+            dialogue.offsetMax = new Vector2(-18, compact ? 118 : 210);
+            float textLeft = compact ? 108 : 132;
+            Place(portraitRect, 18, compact ? 15 : 24, compact ? 70 : 94, compact ? 70 : 94);
+            Place(speakerRect, textLeft, compact ? 9 : 17, 350, 30);
+            var spoken = (RectTransform)dialogueScroll.transform;
+            spoken.offsetMin = compact ? new Vector2(100, 9) : new Vector2(124, 34);
+            spoken.offsetMax = compact ? new Vector2(-14, -47) : new Vector2(-326, -51);
+            dialogueActions.gameObject.SetActive(!compact);
+            resetDialogueScroll = true;
+        }
+
         static void ResizeScroll(ScrollRect scroll, RectTransform content, Text label)
         {
             float height = Mathf.Max(scroll.viewport.rect.height, label.preferredHeight + 12);
@@ -549,7 +652,10 @@ namespace AndesSim
         void BuildTerminal()
         {
             Font mono = Resources.Load<Font>("RobotoMono-Regular");
-            terminalPanel = Box(safe, "GuidedTerminal", new Color(.16f, .22f, .27f));
+            terminalPanel = Box(safe, "GuidedTerminal", OperationsUI.Raised);
+            OperationsUI.Round(terminalPanel.GetComponent<Image>());
+            terminalVisibility = terminalPanel.gameObject.AddComponent<CanvasGroup>();
+            SetTerminalVisibility();
             terminalPanel.anchorMin = new Vector2(.07f, 0);
             terminalPanel.anchorMax = new Vector2(.93f, 1);
             terminalPanel.offsetMin = new Vector2(0, 223);
@@ -564,13 +670,18 @@ namespace AndesSim
             header.anchorMax = Vector2.one;
             header.offsetMin = new Vector2(0, -35);
             header.offsetMax = Vector2.zero;
-            var title = Label(header, "TERMINAL ANDES", 15, 8, 280, 22, 16, Mint, FontStyle.Bold);
+            var title = Label(header, "SWIFT   /   TERMINAL 03", 15, 8, 385, 23, 16, Mint, FontStyle.Bold);
             title.font = mono != null ? mono : font;
 
             terminalState = Label(header, "", 0, 0, 100, 22, 14, White);
-            Stretch(terminalState.rectTransform, 15, 7);
+            Stretch(terminalState.rectTransform, 32, 7);
             terminalState.alignment = TextAnchor.MiddleRight;
             terminalState.font = title.font;
+            var signal = Box(header, "Estado de conexión", Muted);
+            signal.anchorMin = signal.anchorMax = new Vector2(1, .5f);
+            signal.anchoredPosition = new Vector2(-17, 0);
+            signal.sizeDelta = new Vector2(8, 8);
+            terminalIndicator = signal.GetComponent<Image>();
 
             var commandArea = Box(screen, "MonitorCommand", new Color(.028f, .065f, .097f));
             commandArea.anchorMin = new Vector2(0, 1);
@@ -589,6 +700,11 @@ namespace AndesSim
             outputScroll = output.GetComponent<ScrollRect>();
             outputLabel = ScrollBody(outputContent, "OutputLabel", 17, Green);
             outputLabel.font = title.font;
+            outputSource = Label(screen, "", 0, 0, 290, 30, 15, Muted);
+            outputSource.rectTransform.anchorMin = outputSource.rectTransform.anchorMax = Vector2.zero;
+            outputSource.rectTransform.pivot = Vector2.zero;
+            outputSource.rectTransform.anchoredPosition = new Vector2(18, 15);
+            outputSource.font = title.font;
 
             executeButton = MakeButton(screen, "ExecuteCommand", "Ejecutar", RunCommand, true);
             var runRect = executeButton.transform as RectTransform;
@@ -597,6 +713,58 @@ namespace AndesSim
             runRect.anchoredPosition = new Vector2(-14, 10);
             runRect.sizeDelta = new Vector2(162, 43);
         }
+
+        void SetTerminalVisibility()
+        {
+            if (terminalVisibility == null) return;
+            terminalVisibility.alpha = CinematicActive ? 0 : 1;
+            terminalVisibility.interactable = !CinematicActive;
+            terminalVisibility.blocksRaycasts = !CinematicActive;
+        }
+
+        void StopVoice()
+        {
+            voicePaused = false;
+            if (voiceSource == null) return;
+            voiceSource.Stop();
+            voiceSource.clip = null;
+        }
+
+        void UpdateVoiceMeter()
+        {
+            if (voiceMeter == null) return;
+            bool active = IsVoicePlaying && !PresentationPaused;
+            if (voiceMeter.gameObject.activeSelf != active) voiceMeter.gameObject.SetActive(active);
+            if (!active || Time.unscaledTime < nextVoiceSample) return;
+            nextVoiceSample = Time.unscaledTime + .075f;
+            voiceSource.GetOutputData(voiceSamples, 0);
+            for (int i = 0; i < voiceBars.Length; i++)
+            {
+                float peak = 0f;
+                for (int j = i * 16; j < (i + 1) * 16; j++)
+                    peak = Mathf.Max(peak, Mathf.Abs(voiceSamples[j]));
+                voiceBars[i].sizeDelta = new Vector2(3f, 3f + 15f * Mathf.Clamp01(peak * 4f));
+            }
+        }
+
+        void UpdateVoicePause()
+        {
+            if (PresentationPaused)
+            {
+                if (!voicePaused && voiceSource.isPlaying)
+                {
+                    voiceSource.Pause();
+                    voicePaused = true;
+                }
+            }
+            else if (voicePaused)
+            {
+                voicePaused = false;
+                voiceSource.UnPause();
+            }
+        }
+
+        void OnDisable() => StopVoice();
 
         void BuildNotification()
         {
@@ -623,8 +791,8 @@ namespace AndesSim
         void LayoutActions()
         {
             if (!built || primaryButton == null) return;
-            bool showContinue = !IsMentorTyping && AwaitingNextMessage;
-            bool showActions = IsReadyForAction;
+            bool showContinue = !CinematicActive && !IsMentorTyping && AwaitingNextMessage;
+            bool showActions = !CinematicActive && IsReadyForAction;
             bool showSecondary = showActions && !string.IsNullOrWhiteSpace(secondaryCaption);
             primaryLabel.text = showContinue ? "Continuar" : primaryCaption;
             secondaryLabel.text = secondaryCaption;
@@ -636,9 +804,17 @@ namespace AndesSim
 
         void RefreshActions()
         {
+            bool canSkip = CinematicActive && !PresentationPaused;
+            if (skipButton != null && skipButton.gameObject.activeSelf != canSkip)
+                skipButton.gameObject.SetActive(canSkip);
             foreach (var pair in desiredEnabled)
             {
                 if (pair.Key == null) continue;
+                if (pair.Key == skipButton)
+                {
+                    pair.Key.interactable = canSkip;
+                    continue;
+                }
                 if (pair.Key == executeButton)
                 {
                     pair.Key.interactable = CanExecuteQuery;
@@ -647,7 +823,8 @@ namespace AndesSim
                 bool canUse = pair.Key == primaryButton && AwaitingNextMessage
                     ? !IsMentorTyping
                     : pair.Value && (!waitsForMentor.Contains(pair.Key) || IsReadyForAction);
-                pair.Key.interactable = canUse && (!confirmingRestart || pair.Key == confirmButton || pair.Key == cancelButton);
+                pair.Key.interactable = canUse && (!CinematicActive || !waitsForMentor.Contains(pair.Key)) &&
+                    (!confirmingRestart || pair.Key == confirmButton || pair.Key == cancelButton);
             }
         }
 
@@ -666,15 +843,10 @@ namespace AndesSim
             var rect = Box(parent, name, primary ? new Color(.075f, .30f, .24f) : Surface);
             var image = rect.GetComponent<Image>();
             image.raycastTarget = true;
-            var button = rect.gameObject.AddComponent<Button>();
+            var button = rect.gameObject.AddComponent<OperationsButton>();
             button.targetGraphic = image;
-            button.navigation = new Navigation { mode = Navigation.Mode.None };
-            var colors = button.colors;
-            colors.highlightedColor = new Color(1.15f, 1.25f, 1.25f);
-            colors.pressedColor = new Color(.7f, .9f, .95f);
-            colors.disabledColor = new Color(.48f, .55f, .60f, .8f);
-            button.colors = colors;
-            var text = Label(rect, caption, 8, 3, 100, 30, 15, primary ? Mint : White, FontStyle.Bold);
+            OperationsUI.Style(button, primary ? OperationsUI.Mint : Surface, primary);
+            var text = Label(rect, caption, 8, 3, 100, 30, 15, primary ? OperationsUI.Ink : White, FontStyle.Bold);
             Stretch(text.rectTransform, 8, 3);
             text.alignment = TextAnchor.MiddleCenter;
             text.resizeTextForBestFit = true;
@@ -682,7 +854,7 @@ namespace AndesSim
             text.resizeTextMaxSize = 19;
             button.onClick.AddListener(() =>
             {
-                if (!button.interactable || lastActionFrame == Time.frameCount) return;
+                if (!button.interactable || (CinematicActive && wait) || lastActionFrame == Time.frameCount) return;
                 lastActionFrame = Time.frameCount;
                 callback?.Invoke();
             });

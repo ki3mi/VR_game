@@ -19,6 +19,7 @@ namespace AndesSim.Editor
     {
         const string Running = "Andes.MobileValidation.Running";
         const string DirectoryKey = "Andes.MobileValidation.Output";
+        const double RunTimeout = 420;
         const BindingFlags Members = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
         static readonly Stack<IEnumerator> steps = new Stack<IEnumerator>();
         static readonly List<string> checks = new List<string>();
@@ -28,6 +29,7 @@ namespace AndesSim.Editor
         static ExplorationController explorer;
         static MentorPresenter mentor;
         static TrainingDirector director;
+        static EquipmentPresentation equipment;
         static Touchscreen touchscreen;
         static Mouse mouse;
         static MouseState? mouseState;
@@ -72,7 +74,7 @@ namespace AndesSim.Editor
                 steps.Clear();
                 finishPending = false;
                 steps.Push(Validate());
-                deadline = EditorApplication.timeSinceStartup + 270;
+                deadline = EditorApplication.timeSinceStartup + RunTimeout;
                 waitUntil = EditorApplication.timeSinceStartup + 1;
                 Application.logMessageReceived += CaptureError;
                 EditorApplication.update += Tick;
@@ -90,7 +92,7 @@ namespace AndesSim.Editor
             try
             {
                 if (EditorApplication.timeSinceStartup < waitUntil) return;
-                Require(EditorApplication.timeSinceStartup < deadline, "La validación superó 270 segundos.");
+                Require(EditorApplication.timeSinceStartup < deadline, "La validación superó " + RunTimeout + " segundos.");
                 if (steps.Count == 0) { Finish(); return; }
                 var step = steps.Peek();
                 if (!step.MoveNext()) steps.Pop();
@@ -125,10 +127,18 @@ namespace AndesSim.Editor
             explorer = Object.FindAnyObjectByType<ExplorationController>();
             director = Object.FindAnyObjectByType<TrainingDirector>();
             mentor = Object.FindAnyObjectByType<MentorPresenter>();
-            Require(mobile != null && explorer != null && director != null && mentor != null, "Faltan los componentes del entrenamiento.");
+            equipment = Object.FindAnyObjectByType<EquipmentPresentation>();
+            Require(mobile != null && explorer != null && director != null && mentor != null && equipment != null,
+                "Faltan los componentes del entrenamiento o de la presentación de equipos.");
 
             SetResolution(1280, 720);
             yield return .5d;
+            Require(Visible("MainMenu") && MobileExperience.IsPaused, "El entrenamiento debe comenzar en la portada.");
+            var menuStart = explorer.viewCamera.transform.position;
+            yield return WaitUntil(() => Vector3.Distance(menuStart, explorer.viewCamera.transform.position) > .012f,
+                "La cámara de la portada no recorrió el centro de datos.");
+            yield return Screenshot("00_portada_16_9.png");
+            Check("Portada sobre el centro de datos con recorrido de cámara");
             yield return Click("Configuración");
             yield return Click("Giroscopio");
             if (!mobile.HasGyroscope) Require(!mobile.GyroscopeMode, "El Editor sin sensor debe conservar el arrastre.");
@@ -164,6 +174,7 @@ namespace AndesSim.Editor
             yield return Primary();
             yield return Ready();
             yield return SelectWorld("terminal_swift", true);
+            yield return ValidateRemoteShot();
             yield return WaitUntil(() => mentor.AwaitingNextMessage && !mentor.IsMentorTyping, "Falta Continuar entre las dos indicaciones.");
             Require(mentor.PrimaryActionLabel == "Continuar" && !ExecuteButton().interactable && !mentor.CanExecuteQuery,
                 "Solo Continuar debe estar disponible hasta que Elliot indique ejecutar.");
@@ -205,7 +216,7 @@ namespace AndesSim.Editor
             yield return .65d;
             Require(MobileExperience.IsPaused && director.game.CurrentTime == pausedAt, "Ajustes debe pausar la reproducción.");
             yield return Click("Volver");
-            yield return Stage(TrainingStage.PaymentQuery, 18);
+            yield return Stage(TrainingStage.PaymentQuery, 35);
             Require(director.game.OrdersSent == 36, "La reconstrucción debe llegar a 36 órdenes.");
             yield return SelectWorld("terminal_swift");
             yield return Query(TrainingStage.PaymentReview);
@@ -225,6 +236,14 @@ namespace AndesSim.Editor
                 yield return Primary();
                 yield return Ready();
                 yield return SelectWorld(evidenceTargets[i]);
+                if (evidence[i] == ScenarioData.PrinterEvidenceId || evidence[i] == ScenarioData.SwitchEvidenceId)
+                {
+                    yield return WaitUntil(() => equipment.IsPlaying && mentor.CinematicActive, "Falta el primer plano de " + evidence[i]);
+                    yield return .8d;
+                    Require(equipment.IsPlaying && mentor.BlocksWorldInput, "El primer plano de evidencia debe bloquear el mundo.");
+                    yield return Screenshot(evidence[i] == ScenarioData.PrinterEvidenceId
+                        ? "12_inspeccion_impresora_20_9.png" : "13_inspeccion_switch_20_9.png");
+                }
                 yield return Ready();
                 Require(mentor.PrimaryActionLabel == "Guardar evidencia", "Falta la acción para guardar " + evidence[i]);
                 yield return Primary();
@@ -300,14 +319,42 @@ namespace AndesSim.Editor
             yield return Primary();
             yield return Ready();
             yield return SelectWorld("terminal_swift", true);
-            yield return WaitUntil(() => mentor.AwaitingNextMessage, "Falta la segunda sección de la consulta.");
+            yield return WaitUntil(() => mentor.AwaitingNextMessage && mentor.CinematicActive, "Falta la segunda sección durante la reconstrucción.");
             yield return Click("Menú");
             yield return Click("Reiniciar entrenamiento");
             yield return Click("ConfirmRestart");
             yield return Stage(TrainingStage.Welcome);
-            Require(!mentor.IsTerminalOpen && !mentor.CanExecuteQuery && mentor.PendingMessageCount == 0 && director.QueryCount == 0,
+            Require(!mentor.CinematicActive && !Visible("SkipCinematic") && !mentor.IsTerminalOpen &&
+                !mentor.CanExecuteQuery && mentor.PendingMessageCount == 0 && director.QueryCount == 0,
                 "Reiniciar debe borrar la consulta y sus instrucciones pendientes.");
-            Check("Reiniciar una consulta pendiente limpia sus secciones y la autorización");
+            Check("Reiniciar durante la reconstrucción limpia el plano, las secciones pendientes y la autorización");
+        }
+
+        static IEnumerator ValidateRemoteShot()
+        {
+            yield return WaitUntil(() => Visible("Lugar y hora de la reconstrucción"), "Falta la reconstrucción de las 20:36.", 15);
+            var caption = mentor.Root.GetComponentsInChildren<Text>().First(t => t.text.StartsWith("Estación remota"));
+            var terminal = ExecuteButton().GetComponentInParent<CanvasGroup>();
+            Require(terminal != null && terminal.alpha == 0 && !terminal.blocksRaycasts && mentor.IsTerminalOpen &&
+                !mentor.CanExecuteQuery && mentor.BlocksWorldInput && Visible("SkipCinematic") && !Visible("PrimaryAction"),
+                "La terminal y Continuar deben ceder el plano a la estación remota.");
+            yield return Screenshot("09_estacion_remota_16_9.png");
+            yield return Click("Ajustes");
+            var camera = explorer.viewCamera.transform;
+            var position = camera.position;
+            var rotation = camera.rotation;
+            yield return .6d;
+            Require(mentor.PresentationPaused && mentor.CinematicActive && !Visible("SkipCinematic") &&
+                Vector3.Distance(position, camera.position) < .002f && Quaternion.Angle(rotation, camera.rotation) < .05f,
+                "Abrir ajustes durante el plano debe detener la cámara y ocultar Omitir.");
+            yield return Click("Volver");
+            yield return WaitUntil(() => caption != null && caption.text.StartsWith("Centro de datos"),
+                "Falta el plano de llegada de la sesión al centro de datos.", 20);
+            yield return Screenshot("10_llegada_centro_16_9.png");
+            yield return WaitUntil(() => !mentor.CinematicActive, "La reconstrucción no terminó al llegar la solicitud.", 15);
+            Require(!Visible("SkipCinematic") && mentor.IsTerminalOpen && terminal.alpha == 1 && terminal.blocksRaycasts &&
+                mentor.AwaitingNextMessage && director.QueryCount == 0, "La reconstrucción perdió la terminal o su confirmación pendiente.");
+            Check("Estación remota, pausa y llegada al centro de datos con retorno natural a la confirmación pendiente");
         }
 
         static IEnumerator Primary() => Click("PrimaryAction");
@@ -326,6 +373,15 @@ namespace AndesSim.Editor
             int before = director.QueryCount;
             yield return Click("ExecuteCommand");
             yield return Click("ExecuteCommand");
+            if (next == TrainingStage.AccessReview)
+            {
+                yield return WaitUntil(() => equipment.IsPlaying && mentor.CinematicActive, "Falta el plano del monitor de acceso.", 15);
+                yield return Screenshot("11_monitor_acceso_16_9.png");
+                yield return Click("SkipCinematic");
+                Require(!mentor.CinematicActive && !equipment.IsPlaying && !Visible("SkipCinematic") &&
+                    director.QueryCount == before + 1, "Omitir debe devolver el monitor con una sola consulta registrada.");
+                Check("Omitir un plano de equipo conserva el resultado y el número de consultas");
+            }
             yield return Stage(next);
             Require(director.LastQuerySucceeded && mentor.IsTerminalOpen && director.QueryCount == before + 1 &&
                 !button.interactable && !mentor.CanExecuteQuery && mentor.PrimaryActionLabel == "Continuar",
@@ -343,7 +399,7 @@ namespace AndesSim.Editor
                 $"Una sección se recorta en {Screen.width}×{Screen.height}: {body.text}");
         }
 
-        static IEnumerator Stage(TrainingStage stage, double timeout = 6)
+        static IEnumerator Stage(TrainingStage stage, double timeout = 20)
         {
             yield return WaitUntil(() => director.Stage == stage, "Etapa esperada " + stage, timeout);
             yield return Ready();
@@ -351,11 +407,11 @@ namespace AndesSim.Editor
 
         static IEnumerator Ready()
         {
-            double end = EditorApplication.timeSinceStartup + 10;
-            while (!mentor.IsReadyForAction)
+            double end = EditorApplication.timeSinceStartup + 35;
+            while (mentor.CinematicActive || !mentor.IsReadyForAction)
             {
                 Require(EditorApplication.timeSinceStartup < end, "Elliot no terminó de entregar el diálogo: " + director.Stage);
-                if (mentor.AwaitingNextMessage)
+                if (!mentor.CinematicActive && mentor.AwaitingNextMessage)
                 {
                     CheckSectionLayout();
                     yield return Primary();
@@ -411,28 +467,40 @@ namespace AndesSim.Editor
             {
                 touchId++;
                 touchState = new TouchState { touchId = touchId, position = from, phase = UnityEngine.InputSystem.TouchPhase.Began };
-                yield return .11d;
+                yield return InputFrame();
                 if (from != to)
                 {
                     touchState = new TouchState { touchId = touchId, position = to, phase = UnityEngine.InputSystem.TouchPhase.Moved };
-                    yield return .11d;
+                    yield return InputFrame();
                 }
                 touchState = new TouchState { touchId = touchId, position = to, phase = UnityEngine.InputSystem.TouchPhase.Ended };
             }
             else
             {
                 mouseState = new MouseState { position = from };
-                yield return .09d;
+                yield return InputFrame();
                 mouseState = new MouseState { position = from }.WithButton(MouseButton.Left);
-                yield return .09d;
+                yield return InputFrame();
                 if (from != to)
                 {
                     mouseState = new MouseState { position = to, delta = to - from }.WithButton(MouseButton.Left);
-                    yield return .09d;
+                    yield return InputFrame();
                 }
                 mouseState = new MouseState { position = to };
             }
-            yield return .24d;
+            yield return InputFrame();
+        }
+
+        static IEnumerator InputFrame()
+        {
+            // Editor updates and InputSystem dynamic updates can advance at different rates.
+            double end = EditorApplication.timeSinceStartup + 6;
+            int frame = Time.frameCount;
+            while (touchState.HasValue || mouseState.HasValue || Time.frameCount <= frame + 1)
+            {
+                Require(EditorApplication.timeSinceStartup < end, "El dispositivo de prueba no recibió la entrada en Game View.");
+                yield return null;
+            }
         }
 
         static void Inject()
@@ -450,9 +518,10 @@ namespace AndesSim.Editor
 
         static IEnumerator Screenshot(string file)
         {
-            ScreenCapture.CaptureScreenshot(Path.Combine(output, file));
+            string path = Path.Combine(output, file);
+            ScreenCapture.CaptureScreenshot(path);
+            yield return WaitUntil(() => File.Exists(path) && new FileInfo(path).Length > 0, "No se guardó la captura " + file);
             captures.Add(file);
-            yield return .35d;
         }
 
         static void SetResolution(int width, int height)

@@ -49,6 +49,12 @@ namespace AndesSim
         ExplorationTarget[] targets;
         DefenseControl[] controls;
         AudioManager cues;
+        TransmissionPresentation transmissionView;
+        TrainingPhaseVisuals phaseVisuals;
+        IncidentReconstruction incidentFilm;
+        EquipmentPresentation equipmentFilm;
+        Coroutine shot;
+        Action afterShot;
         AlarmSystem alarm;
         XRInteractionSimulator simulator;
         InputActionManager simulatorInputs;
@@ -78,6 +84,10 @@ namespace AndesSim
             targets = FindObjectsByType<ExplorationTarget>();
             controls = FindObjectsByType<DefenseControl>();
             cues = GetComponent<AudioManager>();
+            transmissionView = GetComponent<TransmissionPresentation>();
+            phaseVisuals = GetComponent<TrainingPhaseVisuals>();
+            incidentFilm = GetComponent<IncidentReconstruction>();
+            equipmentFilm = GetComponent<EquipmentPresentation>();
             alarm = FindAnyObjectByType<AlarmSystem>();
             simulator = FindAnyObjectByType<XRInteractionSimulator>();
             if (simulator != null)
@@ -94,6 +104,7 @@ namespace AndesSim
             exploration.SetGuidedMode(true);
             exploration.TargetActivated += OnTargetActivated;
             mentor.RestartRequested += BeginNewTraining;
+            mentor.CinematicSkipRequested += SkipShot;
             game.Changed += RefreshStatus;
             BuildMarker();
             initialized = true;
@@ -112,7 +123,7 @@ namespace AndesSim
 
         void OnDestroy()
         {
-            if (transmission != null) StopCoroutine(transmission);
+            StopTransmission();
             SetSimulatorInputSuspended(false);
             if (simulator != null) simulator.mouseScrollRotateSensitivity = scrollRotation;
             if (exploration != null)
@@ -123,6 +134,7 @@ namespace AndesSim
             if (mentor != null)
             {
                 mentor.RestartRequested -= BeginNewTraining;
+                mentor.CinematicSkipRequested -= SkipShot;
             }
             if (game != null) game.Changed -= RefreshStatus;
             if (marker != null) Destroy(marker.gameObject);
@@ -130,6 +142,8 @@ namespace AndesSim
 
         void OnDisable()
         {
+            CancelShot();
+            StopTransmission();
             SetSimulatorInputSuspended(false);
             if (simulator != null) simulator.mouseScrollRotateSensitivity = scrollRotation;
         }
@@ -137,11 +151,12 @@ namespace AndesSim
         public void BeginNewTraining()
         {
             if (!initialized) return;
+            CancelShot();
             mentor.CancelPendingMessages();
             if (trainingGeneration > 0) mentor.AddPlayerMessage("Quiero comenzar un entrenamiento nuevo.");
             trainingGeneration++;
             mentor.AddSystemMessage("ENTRENAMIENTO " + trainingGeneration.ToString("00") + " · Nuevo expediente");
-            if (transmission != null) { StopCoroutine(transmission); transmission = null; }
+            StopTransmission();
             game.ResetScenario();
             game.SelectMode(SimMode.Ataque);
             game.ClearResultHistory();
@@ -166,12 +181,14 @@ namespace AndesSim
             mentor.CloseTerminal();
             attentionTarget = null;
             string explanation;
+            string[] voiceIds = Array.Empty<string>();
             string action = null;
             Action callback = null;
             bool modal = false;
             switch (next)
             {
                 case TrainingStage.Welcome:
+                    voiceIds = new[] { "EA-VO-001" };
                     chapter = "01 / BIENVENIDA AL EQUIPO";
                     objective = "Reconstruye el incidente y aprende a impedir que se repita";
                     explanation = "Soy Elliot Alderson. Investigaremos una sesión nocturna y probaremos cómo prevenir otro incidente. Los datos del ejercicio son ficticios.";
@@ -180,12 +197,14 @@ namespace AndesSim
                     modal = true;
                     break;
                 case TrainingStage.Orientation:
+                    voiceIds = new[] { "EA-VO-002", "EA-VO-003" };
                     chapter = "02 / RECONSTRUIR EL ACCESO";
                     objective = "Acércate a la TERMINAL SWIFT y selecciónala";
                     explanation = "SWIFT transmite órdenes de pago. Cuando una orden se envía, su procesamiento aún está pendiente.\n\nArrastra para mirar. Usa «Llévame al objetivo» o toca un destino de teletransporte. Cuando llegues, toca la terminal marcada.";
                     attentionTarget = Target("terminal_swift");
                     break;
                 case TrainingStage.AccessQuery:
+                    voiceIds = new[] { "EA-VO-004" };
                     chapter = "02 / RECONSTRUIR EL ACCESO";
                     objective = "Ejecuta la consulta de accesos y revisa la sesión de las 20:36";
                     explanation = "La sesión empezó el 4 de febrero de 2016 a las 20:36. Los filtros --from y --to delimitan el horario que vamos a revisar.";
@@ -196,11 +215,14 @@ namespace AndesSim
                     explanation = "La cuenta abrió una sesión fuera de horario y sin segundo factor.";
                     break;
                 case TrainingStage.Transmission:
+                    voiceIds = new[] { "EA-VO-007" };
                     chapter = "03 / OBSERVAR LOS ENVÍOS";
                     objective = "Observa el reloj y el contador hasta las 22:06";
                     explanation = "Observa cómo suben las órdenes hasta las 22:06, mientras la impresora sigue apagada.";
+                    modal = true;
                     break;
                 case TrainingStage.PaymentQuery:
+                    voiceIds = new[] { "EA-VO-008" };
                     chapter = "03 / OBSERVAR LOS ENVÍOS";
                     objective = "Selecciona la terminal y consulta las órdenes enviadas";
                     explanation = "Son las 22:06 y hay 36 órdenes. Toca la terminal para comprobar cuáles salieron.";
@@ -212,6 +234,7 @@ namespace AndesSim
                     explanation = "La cola confirma 36 órdenes enviadas, aunque la impresora estaba apagada.";
                     break;
                 case TrainingStage.SessionEnd:
+                    voiceIds = new[] { "EA-VO-011" };
                     chapter = "03 / FIN DE LA RECONSTRUCCIÓN";
                     objective = "Revisa el cierre a las 03:59 del día siguiente";
                     explanation = "La sesión terminó a las 03:59 del 5 de febrero. Busca los tres hallazgos de la sala para reconstruir qué ocurrió.";
@@ -219,18 +242,21 @@ namespace AndesSim
                     callback = () => Enter(TrainingStage.Investigate);
                     break;
                 case TrainingStage.Investigate:
+                    voiceIds = new[] { "EA-VO-012" };
                     chapter = "04 / CONSERVAR LAS EVIDENCIAS";
                     objective = "Inspecciona y guarda las tres evidencias de la sala";
                     explanation = InvestigationMessage();
                     attentionTarget = NextEvidenceTarget();
                     break;
                 case TrainingStage.PrepareDefense:
+                    voiceIds = new[] { "EA-VO-017" };
                     chapter = "05 / PREPARAR LA DEFENSA";
                     objective = "Ve al PANEL DE SEGURIDAD y selecciónalo";
                     explanation = "Ya tienes las tres evidencias. Toca el panel de seguridad para activar los controles antes de repetir el intento.";
                     attentionTarget = Target("panel_controles");
                     break;
                 case TrainingStage.Mfa:
+                    voiceIds = new[] { "EA-VO-018" };
                     chapter = "05 / AUTENTICACIÓN";
                     objective = "Activa MFA en el panel de seguridad";
                     explanation = "MFA exige un segundo factor, como una llave de seguridad. Actívalo y observa cómo cambia el indicador.";
@@ -239,6 +265,7 @@ namespace AndesSim
                     attentionTarget = Target("panel_controles");
                     break;
                 case TrainingStage.Schedule:
+                    voiceIds = new[] { "EA-VO-019" };
                     chapter = "05 / AUTORIZACIÓN";
                     objective = "Activa la política de horario con bloqueo y alerta";
                     explanation = "La política permite el acceso de 08:00 a 18:00. Fuera de ese horario, bloquea la sesión y envía una alerta.";
@@ -247,6 +274,7 @@ namespace AndesSim
                     attentionTarget = Target("panel_controles");
                     break;
                 case TrainingStage.Siem:
+                    voiceIds = new[] { "EA-VO-020" };
                     chapter = "05 / OBSERVABILIDAD Y EVIDENCIA";
                     objective = "Activa el SIEM con protección del registro";
                     explanation = "El SIEM reúne los eventos para investigarlos. Activa la copia central con acceso restringido y protección de integridad.";
@@ -255,12 +283,14 @@ namespace AndesSim
                     attentionTarget = Target("panel_controles");
                     break;
                 case TrainingStage.DefenseReady:
+                    voiceIds = new[] { "EA-VO-021" };
                     chapter = "06 / PROBAR LOS CONTROLES";
                     objective = "Regresa a la TERMINAL SWIFT y selecciona el intento protegido";
                     explanation = "Con los tres controles activos, vuelve a la terminal y repite el intento de las 20:36.";
                     attentionTarget = Target("terminal_swift");
                     break;
                 case TrainingStage.DefenseResult:
+                    voiceIds = new[] { "EA-VO-023" };
                     chapter = "06 / INTENTO BLOQUEADO";
                     objective = "Comprueba el bloqueo, la baliza roja y las 0 órdenes";
                     explanation = "La sesión se bloqueó a las 20:36 con 0 órdenes. La baliza y la alarma avisan del rechazo. El SIEM conserva el evento.";
@@ -268,6 +298,7 @@ namespace AndesSim
                     callback = () => Enter(TrainingStage.ProtectedQuery);
                     break;
                 case TrainingStage.ProtectedQuery:
+                    voiceIds = new[] { "EA-VO-025" };
                     chapter = "07 / VERIFICAR LA EVIDENCIA";
                     objective = "Selecciona la terminal y consulta el evento bloqueado";
                     explanation = "Toca la terminal para consultar el evento de bloqueo que quedó registrado en el SIEM.";
@@ -279,6 +310,7 @@ namespace AndesSim
                     explanation = "El evento de las 20:36 confirma el bloqueo y las 0 órdenes enviadas.";
                     break;
                 case TrainingStage.Comparison:
+                    voiceIds = new[] { "EA-VO-028", "EA-VO-029" };
                     chapter = "08 / COMPARAR LAS DOS EJECUCIONES";
                     objective = "Compara tus resultados reales: 36 órdenes frente a 0";
                     explanation = "ATAQUE · EJECUCIÓN PREVIA: " + game.AttackResultOrders + " órdenes enviadas.\nDEFENSA · EJECUCIÓN ACTUAL: " + game.DefenseResultOrders + " órdenes enviadas.\n\nReuniste " + TrainingEvidenceCount + "/3 evidencias y completaste " + QueryCount + "/3 consultas. Los controles estaban activos antes del segundo intento.";
@@ -287,6 +319,7 @@ namespace AndesSim
                     modal = true;
                     break;
                 case TrainingStage.Debrief:
+                    voiceIds = new[] { "EA-VO-030", "EA-VO-031" };
                     chapter = "08 / CIERRE CON ELLIOT";
                     objective = "Relaciona cada acción con su función de seguridad";
                     explanation = "MFA verifica un segundo factor. La política de horario decide cuándo se autoriza el acceso y bloquea las sesiones fuera de turno.\n\nEl SIEM conserva la evidencia del intento. Contrasta siempre los registros con otras fuentes.";
@@ -295,6 +328,7 @@ namespace AndesSim
                     modal = true;
                     break;
                 default:
+                    voiceIds = new[] { "EA-VO-032" };
                     chapter = "ENTRENAMIENTO COMPLETADO";
                     objective = "Caso cerrado · 36 → 0 órdenes";
                     explanation = "Caso cerrado. Puedes empezar otro entrenamiento o repetir la prueba protegida con el expediente actual.\n\nCRÉDITOS\nEntorno y sonidos: ANDES-SIM.\nUnity XR Interaction Toolkit, Simulator y LegacyRuntime: Unity Technologies.\n\nLiberation Sans: Google y Red Hat, SIL OFL 1.1.\nRoboto Mono: Google, Apache 2.0.\nRetrato y asistencia en el desarrollo: OpenAI.";
@@ -306,7 +340,7 @@ namespace AndesSim
             }
             string report = StageConfirmation(next);
             mentor.Show(chapter, objective, explanation, action, Guard(callback, report), (int)next + 1,
-                Enum.GetValues(typeof(TrainingStage)).Length, modal);
+                Enum.GetValues(typeof(TrainingStage)).Length, modal, voiceIds);
             mentor.SetPendingEvidence(next == TrainingStage.Investigate ? PendingEvidenceTitles() : null);
             if (action == null) mentor.SetActions(null, null);
             if (IsSpatialStage()) SetTravelAction();
@@ -334,7 +368,7 @@ namespace AndesSim
             int generation = trainingGeneration;
             return () =>
             {
-                if (changing || Stage != expected || trainingGeneration != generation || !mentor.IsReadyForAction ||
+                if (changing || mentor.CinematicActive || Stage != expected || trainingGeneration != generation || !mentor.IsReadyForAction ||
                     Time.unscaledTime - lastActionTime < .22f) return;
                 lastActionTime = Time.unscaledTime;
                 changing = true;
@@ -349,13 +383,26 @@ namespace AndesSim
 
         void OnTargetActivated(ExplorationTarget target)
         {
-            if (!mentor.IsReadyForAction) return;
+            if (!mentor.IsReadyForAction || mentor.CinematicActive || Stage == TrainingStage.Transmission) return;
             if (target.kind != ExplorationTarget.Kind.Inspection)
             {
+                cues?.PlayTravel();
                 mentor.AddPlayerMessage("Me desplacé a " + target.title + ".");
-                mentor.SetMessage("Estás en " + target.title + ". Toca el equipo señalado por el marcador.");
+                string voiceId = target.uniqueId switch
+                {
+                    "portal_entrada" => "EA-CXT-01A",
+                    "TP_Entrada" => "EA-CXT-01B",
+                    "TP_Racks" => "EA-CXT-01C",
+                    "TP_Terminal" => "EA-CXT-01D",
+                    "TP_Switch" => "EA-CXT-01E",
+                    "TP_Impresora" => "EA-CXT-01F",
+                    "TP_Controles" => "EA-CXT-01G",
+                    _ => null
+                };
+                mentor.SetMessage("Estás en " + target.title + ". Toca el equipo señalado por el marcador.", voiceId);
                 return;
             }
+            cues?.PlayInspect();
             mentor.AddPlayerMessage("Inspeccioné " + target.title + ".");
             exploration.CloseInspection();
             if (target.uniqueId == "terminal_swift")
@@ -363,16 +410,22 @@ namespace AndesSim
                 switch (Stage)
                 {
                     case TrainingStage.Orientation:
-                        if (!game.StartAttack()) { mentor.SetMessage("La reconstrucción no pudo empezar. Abre Menú y usa «Reiniciar entrenamiento»."); return; }
+                        if (!game.StartAttack())
+                        {
+                            mentor.SetMessage("La reconstrucción no pudo empezar. Abre Menú y usa «Reiniciar entrenamiento».", "EA-CXT-05");
+                            return;
+                        }
                         game.SetSimulationPaused(true);
                         Enter(TrainingStage.AccessQuery);
-                        OpenQuery(); return;
+                        OpenQuery();
+                        BeginShot(incidentFilm != null ? incidentFilm.Play(this) : null);
+                        return;
                     case TrainingStage.AccessQuery:
                     case TrainingStage.PaymentQuery:
                     case TrainingStage.ProtectedQuery:
                         OpenQuery(); return;
                     case TrainingStage.DefenseReady:
-                        mentor.SetMessage("Pulsa «Simular intento protegido» para repetir el intento de las 20:36.");
+                        mentor.SetMessage("Pulsa «Simular intento protegido» para repetir el intento de las 20:36.", "EA-VO-022");
                         mentor.SetActions("Simular intento protegido", Guard(StartProtectedAttempt), "Llévame a terminal", Guard(TravelToAttention));
                         return;
                 }
@@ -387,10 +440,10 @@ namespace AndesSim
             }
             if (target.uniqueId == "panel_controles" && Stage >= TrainingStage.Mfa && Stage <= TrainingStage.Siem)
                 return;
-            string description = target.uniqueId == "rack_servidor" || target.uniqueId.StartsWith("rack", StringComparison.Ordinal)
-                ? "Los racks alojan servidores. Para este caso, toca el equipo marcado."
-                : "Sigue el marcador verde para completar el objetivo.";
-            mentor.SetMessage(description);
+            if (target.uniqueId.StartsWith("rack", StringComparison.Ordinal))
+                mentor.SetMessage("Los racks alojan servidores. Para este caso, toca el equipo marcado.", "EA-CXT-03");
+            else
+                mentor.SetMessage("Sigue el marcador verde para completar el objetivo.", "EA-CXT-04");
         }
 
         void OpenQuery()
@@ -409,7 +462,9 @@ namespace AndesSim
             LastQuerySucceeded = false;
             LastQueryOutput = string.Empty;
             mentor.SetActions(null, null);
-            mentor.SetTerminal(command, instruction, Guard(() => RunQuery(command)));
+            string voiceId = query == TrainingStage.AccessQuery ? "EA-VO-005" :
+                query == TrainingStage.PaymentQuery ? "EA-VO-009" : "EA-VO-026";
+            mentor.SetTerminal(command, instruction, Guard(() => RunQuery(command)), voiceId);
             if (query == TrainingStage.ProtectedQuery) alarm?.Silence();
         }
 
@@ -456,11 +511,15 @@ namespace AndesSim
             objective = review == TrainingStage.AccessReview ? "Identifica el acceso de las 20:36" :
                 review == TrainingStage.PaymentReview ? "Confirma las 36 órdenes con la impresora apagada" :
                 "Identifica el evento protegido de las 20:36";
+            string voiceId = review == TrainingStage.AccessReview ? "EA-VO-006" :
+                review == TrainingStage.PaymentReview ? "EA-VO-010" : "EA-VO-027";
             mentor.Show(chapter, objective, explanation, "Continuar", Guard(next, interpretationReport), (int)review + 1,
-                Enum.GetValues(typeof(TrainingStage)).Length);
+                Enum.GetValues(typeof(TrainingStage)).Length, false, voiceId);
             mentor.SetTerminalOutput(LastQueryOutput, true);
             cues?.PlayNotice();
             RefreshStatus();
+            if (review != TrainingStage.ProtectedReview)
+                PlayEquipment(review == TrainingStage.AccessReview ? "access" : "payments");
         }
 
         void StartTransmission()
@@ -471,21 +530,60 @@ namespace AndesSim
 
         IEnumerator PlayTransmission()
         {
-            while (!mentor.IsReadyForAction) yield return null;
+            while (!mentor.IsReadyForAction || mentor.PresentationPaused) yield return null;
+
+            const float introSeconds = 1.05f;
+            const float flightSeconds = .78f;
+            const float clearanceSeconds = .90f;
+            const float closingSeconds = 1.40f;
             DateTime start = game.CurrentTime;
             DateTime end = game.data.OrdersDeadline;
+            int total = game.data.totalOrders;
+            float sendingSeconds = Mathf.Max(transmissionSeconds, total * .24f);
+            float lastSend = introSeconds + sendingSeconds;
+            float closeAt = lastSend + clearanceSeconds;
+            float finishAt = closeAt + closingSeconds;
+            bool showing = transmissionView != null && transmissionView.Begin(exploration.viewCamera, mentor,
+                Target("terminal_swift"), Target(ScenarioData.SwitchEvidenceId), Target(ScenarioData.PrinterEvidenceId), total);
             float elapsed = 0;
-            while (elapsed < transmissionSeconds)
+            int sent = game.OrdersSent;
+            while (elapsed < finishAt)
             {
-                if (MobileExperience.IsPaused) { yield return null; continue; }
-                elapsed += Time.unscaledDeltaTime;
-                double fraction = Math.Min(1, elapsed / Math.Max(.1f, transmissionSeconds));
-                game.AdvanceGuidedTo(start.AddTicks((long)((end.Ticks - start.Ticks) * fraction)));
                 yield return null;
+                if (mentor.PresentationPaused) continue;
+                // Keep individual pulses visible even if a frame stalls.
+                elapsed = Mathf.Min(finishAt, elapsed + Mathf.Min(Time.unscaledDeltaTime, .05f));
+                double fraction = Math.Max(0, Math.Min(1, (elapsed - introSeconds) / (double)sendingSeconds));
+                if (elapsed >= lastSend) game.AdvanceGuidedTo(end);
+                else game.AdvanceGuidedTo(start.AddTicks((long)((end.Ticks - start.Ticks) * fraction)));
+
+                int current = game.OrdersSent;
+                if (showing)
+                {
+                    for (int i = sent; i < current; i++)
+                    {
+                        transmissionView.Emit(elapsed);
+                        cues?.PlayPulse();
+                    }
+                    float cameraProgress = Mathf.InverseLerp(0f, lastSend, elapsed);
+                    float closing = Mathf.InverseLerp(closeAt, finishAt, elapsed);
+                    transmissionView.Present(elapsed, flightSeconds, current, total, cameraProgress, closing);
+                }
+                sent = current;
             }
-            game.AdvanceGuidedTo(end);
+            transmissionView?.End();
             transmission = null;
             Enter(TrainingStage.PaymentQuery);
+        }
+
+        void StopTransmission()
+        {
+            if (transmission != null)
+            {
+                StopCoroutine(transmission);
+                transmission = null;
+            }
+            transmissionView?.End();
         }
 
         void InspectEvidence(EvidenceItem evidence)
@@ -501,11 +599,20 @@ namespace AndesSim
                 detail = "La impresora está apagada. La cola confirma 36 envíos, aunque no haya comprobantes impresos. Guarda la evidencia.";
             else
                 detail = "El switch conecta la terminal con la red local. Guarda su identificación como contexto. Para evaluar una intrusión harían falta registros y configuración de red.";
-            mentor.SetMessage(detail);
+            if (evidence.evidenceId == LogViewer.EvidenceId)
+                mentor.SetMessage(detail, "EA-VO-013", "EA-VO-014");
+            else
+                mentor.SetMessage(detail, evidence.evidenceId == ScenarioData.PrinterEvidenceId ? "EA-VO-015" : "EA-VO-016");
             if (collectedEvidence.Contains(evidence.evidenceId))
                 mentor.SetActions("Ya guardada · seguir investigando", Guard(() => Enter(TrainingStage.Investigate)));
             else
                 mentor.SetActions("Guardar evidencia", Guard(() => SaveEvidence(evidence)));
+            if (!collectedEvidence.Contains(evidence.evidenceId))
+            {
+                string cue = evidence.evidenceId == LogViewer.EvidenceId ? "log" :
+                    evidence.evidenceId == ScenarioData.PrinterEvidenceId ? "printer" : "switch";
+                PlayEquipment(cue);
+            }
         }
 
         void SaveEvidence(EvidenceItem item)
@@ -517,6 +624,7 @@ namespace AndesSim
             {
                 mentor.AddPlayerMessage("Guardé la evidencia: " + game.data.GetEvidenceTitle(item.evidenceId) + ".");
                 cues?.PlayEvidence();
+                if (attentionTarget != null) phaseVisuals?.ShowConfirmation(attentionTarget.AimPosition);
             }
             if (collectedEvidence.Count == 3)
             {
@@ -532,12 +640,12 @@ namespace AndesSim
             var control = controls.FirstOrDefault(value => value.defenseId == id);
             if (control == null || !(control.Activate(game) || game.HasDefense(id)))
             {
-                mentor.SetMessage("El control no se pudo activar. Puedes reiniciar el entrenamiento desde Menú.");
+                mentor.SetMessage("El control no se pudo activar. Puedes reiniciar el entrenamiento desde Menú.", "EA-CXT-07");
                 return;
             }
             mentor.AddPlayerMessage("Activé " + control.Title + " y comprobé su indicador.");
-            cues?.PlayNotice();
-            Enter(next);
+            string cue = id == DefenseControl.ScheduleId ? "schedule" : id;
+            PlayEquipment(cue, () => Enter(next));
         }
 
         void StartProtectedAttempt()
@@ -545,6 +653,61 @@ namespace AndesSim
             if (Stage != TrainingStage.DefenseReady || !game.DefensesReady || !game.StartDefense()) return;
             mentor.AddPlayerMessage("Inicié el intento protegido con MFA, política de horario y SIEM preparados.");
             Enter(TrainingStage.DefenseResult);
+            PlayEquipment("blocked");
+        }
+
+        void PlayEquipment(string cue, Action onComplete = null)
+        {
+            BeginShot(equipmentFilm != null ? equipmentFilm.Play(this, cue) : null, onComplete);
+        }
+
+        void BeginShot(IEnumerator animation, Action onComplete = null)
+        {
+            if (animation == null)
+            {
+                onComplete?.Invoke();
+                return;
+            }
+            CancelShot();
+            mentor.CinematicActive = true;
+            afterShot = onComplete;
+            shot = StartCoroutine(ShowShot(animation));
+        }
+
+        IEnumerator ShowShot(IEnumerator animation)
+        {
+            // Wait for the first subtitle, not for the player's acknowledgement of the next one.
+            yield return null;
+            while (mentor.IsMentorTyping || mentor.PresentationPaused) yield return null;
+            mentor.SetCinematicLayout(true);
+            yield return animation;
+            shot = null;
+            CompleteShot();
+        }
+
+        void SkipShot()
+        {
+            if (mentor.CinematicActive && !mentor.PresentationPaused) CompleteShot();
+        }
+
+        void CompleteShot()
+        {
+            var next = afterShot;
+            CancelShot();
+            next?.Invoke();
+        }
+
+        void CancelShot()
+        {
+            if (shot != null) StopCoroutine(shot);
+            shot = null;
+            afterShot = null;
+            if (mentor == null || !mentor.CinematicActive) return;
+            if (incidentFilm != null) incidentFilm.Cancel();
+            if (equipmentFilm != null) equipmentFilm.Cancel();
+            if (cues != null) cues.StopFoley();
+            mentor.CinematicActive = false;
+            mentor.SetCinematicLayout(false);
         }
 
         void ReplayDefense()
@@ -563,7 +726,7 @@ namespace AndesSim
             {
                 alarm.Silence();
                 mentor.AddPlayerMessage("Silencié la alarma después de comprobar el bloqueo.");
-                mentor.SetMessage("La alarma se silenció. La baliza y el evento del SIEM siguen activos.");
+                mentor.SetMessage("La alarma se silenció. La baliza y el evento del SIEM siguen activos.", "EA-VO-024");
             }
         }
 
@@ -591,8 +754,18 @@ namespace AndesSim
             var station = Target(stationId);
             if (exploration.TravelToStation(station))
             {
+                cues?.PlayTravel();
+                phaseVisuals?.ShowInteraction(station);
                 mentor.AddPlayerMessage("Llegué a la estación de " + attentionTarget.title + ".");
-                mentor.SetMessage("Ya estás en la estación. Toca " + attentionTarget.title + " para continuar.");
+                string voiceId = stationId switch
+                {
+                    "TP_Terminal" => "EA-CXT-02A",
+                    "TP_Impresora" => "EA-CXT-02B",
+                    "TP_Switch" => "EA-CXT-02C",
+                    "TP_Controles" => "EA-CXT-02D",
+                    _ => null
+                };
+                mentor.SetMessage("Ya estás en la estación. Toca " + attentionTarget.title + " para continuar.", voiceId);
             }
         }
 
@@ -631,7 +804,7 @@ namespace AndesSim
         void UpdateAttention()
         {
             if (marker == null) return;
-            bool visible = attentionTarget != null && !mentor.IsTerminalOpen && IsSpatialStage();
+            bool visible = attentionTarget != null && !mentor.CinematicActive && !mentor.IsTerminalOpen && IsSpatialStage();
             marker.gameObject.SetActive(visible);
             if (visible)
             {

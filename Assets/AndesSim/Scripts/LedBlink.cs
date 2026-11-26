@@ -9,11 +9,10 @@ namespace AndesSim
         public float period = 1.6f;
         MaterialPropertyBlock properties;
 
-        void Awake() => properties = new MaterialPropertyBlock();
-
         void Update()
         {
             if (leds == null) return;
+            properties ??= new MaterialPropertyBlock();
             for (int i = 0; i < leds.Length; i++)
             {
                 if (leds[i] == null) continue;
